@@ -15,6 +15,8 @@ import CoreBluetooth
 let serviceID = CBUUID(string:"DDA10001-9302-4E5F-B3EA-65F0A51241ED")
 let channelID = CBUUID(string:"DDA10002-9302-4E5F-B3EA-65F0A51241ED")
 
+let signalID = CBUUID(string:"DDA10003-9302-4E5F-B3EA-65F0A51241ED")
+
 final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCentralManagerDelegate, CBPeripheralDelegate {
     @Published var status = "请选择角色"
     @Published var received = ""
@@ -28,6 +30,66 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
     @Published var sending = false
     @Published var events = [String]()
     @Published var islandError = ""
+    @Published var islandStatus = "未运行"
+    var foreground = true
+    var signal: CBMutableCharacteristic?
+    var listening: CBCentral?
+    var subscribed = false
+    var pendingRead = false
+    var resuming: TimeInterval = 0
+    var demo = false
+    var demoTask: Task<Void,Never>?
+    var hasExtension: Bool {
+        guard let url = Bundle.main.builtInPlugInsURL,
+              let files = try? FileManager.default.contentsOfDirectory(at:url,includingPropertiesForKeys:nil) else { return false }
+        return files.contains { $0.pathExtension == "appex" && Bundle(url:$0)?.object(forInfoDictionaryKey:"CFBundleExecutable") as? String == "LinkIsland" }
+    }
+    func testIsland() {
+        demoTask?.cancel()
+        demo = !ready
+        refreshIsland()
+        if demo {
+            demoTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds:30_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.demo = false
+                self.refreshIsland()
+            }
+        }
+    }
+    func onPhase(_ phase: ScenePhase) {
+        foreground = phase == .active
+        guard foreground else {
+            if phase == .background { log("进入后台，等待蓝牙事件") }
+            return
+        }
+        resuming = now + 12
+        if ready {
+            log("返回前台，重新检查链路")
+            if broadcasting { wake() } else { pendingRead = true; poll() }
+        }
+        tick()
+        refreshIsland()
+    }
+    func wake() {
+        guard let signal, let listening, client == listening.identifier, !queue.isEmpty else { return }
+        _ = host.updateValue(Data([2]),for:signal,onSubscribedCentrals:[listening])
+    }
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral:CBPeripheralManager) { wake() }
+    func peripheralManager(_ peripheral:CBPeripheralManager,central:CBCentral,didSubscribeTo characteristic:CBCharacteristic) {
+        guard broadcasting, characteristic.uuid == signalID, client == nil || client == central.identifier else { return }
+        listening = central
+        client = central.identifier
+        host.stopAdvertising()
+        online()
+        log("已建立加密事件订阅")
+        wake()
+    }
+    func peripheralManager(_ peripheral:CBPeripheralManager,central:CBCentral,didUnsubscribeFrom characteristic:CBCharacteristic) {
+        guard characteristic.uuid == signalID, listening?.identifier == central.identifier else { return }
+        listening = nil
+        if broadcasting { start(true); log("订阅已断开，恢复广播") }
+    }
     var hosted: CBMutableService?
     var heartbeat: Timer?
     var candidate: UUID?
@@ -52,7 +114,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
         let old = local
         battery()
         if old != local { refreshIsland() }
-        if ready && now-last > 6 {
+        if ready && foreground && UIApplication.shared.applicationState == .active && now > resuming && !subscribed && listening == nil && now-last > 10 {
             if broadcasting { start(true); log("对端超时，恢复广播") }
             else { stop("对端超时") }
         }
@@ -63,18 +125,29 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
     @available(iOS 16.2, *)
     func syncIsland() {
         let activities = Activity<LinkAttributes>.activities
-        if !ready || UserDefaults.standard.object(forKey:"island") as? Bool == false {
+        if (!ready && !demo) || UserDefaults.standard.object(forKey:"island") as? Bool == false {
+            islandStatus = "未运行"
+            islandError = ""
             for a in activities { Task { await a.end(nil,dismissalPolicy:.immediate) } }
             return
         }
+        guard hasExtension else { islandError = "未检测到 LinkIsland 扩展。请重新安装并保留 App Extensions。"; return }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { islandError = "请在系统设置允许实时活动"; return }
-        let state = LinkAttributes.ContentState(status:status, power:remote == "—" ? local : remote,total:total)
-        let content = ActivityContent(state:state,staleDate:Date().addingTimeInterval(120))
+        let state = LinkAttributes.ContentState(status:ready ? status : "实时活动测试", power:remote == "—" ? local : remote,total:total)
+        let content = ActivityContent(state:state,staleDate:demo && !ready ? Date().addingTimeInterval(30) : nil)
         islandError = ""
-        if let a = activities.first { Task { await a.update(content) } }
+        if let a = activities.first(where: { $0.activityState == .active || $0.activityState == .stale }) {
+            islandStatus = "系统活动已启动"
+            Task { await a.update(content) }
+        }
         else {
-            do { _ = try Activity.request(attributes:LinkAttributes(),content:content,pushType:nil) }
-            catch { islandError = error.localizedDescription }
+            guard UIApplication.shared.applicationState == .active else { islandStatus = "回到前台后启动"; return }
+            do {
+                _ = try Activity.request(attributes:LinkAttributes(),content:content,pushType:nil)
+                islandStatus = "系统已接受请求"
+                log("已请求实时活动")
+            }
+            catch { islandError = String(describing:error); log(islandError) }
         }
     }
     var host: CBPeripheralManager!
@@ -100,6 +173,12 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
         heartbeat?.invalidate()
         active = false
         hosted = nil
+        listening = nil
+        signal = nil
+        pendingRead = false
+        subscribed = false
+        demo = false
+        demoTask?.cancel()
         broadcasting = false
         candidate = nil
         samples = 0
@@ -139,6 +218,9 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
             status = "等待对方连接"
             let s = CBMutableService(type:serviceID,primary:true)
             s.characteristics = [CBMutableCharacteristic(type:channelID,properties:[.read,.write],value:nil,permissions:[.readEncryptionRequired,.writeEncryptionRequired])]
+            let notify = CBMutableCharacteristic(type:signalID,properties:[.indicate,.indicateEncryptionRequired],value:nil,permissions:[])
+            signal = notify
+            s.characteristics = (s.characteristics ?? []) + [notify]
             hosted = s
             host.add(s)
         } else {
@@ -183,6 +265,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
         }
         sending = true
         notice = "发送中"
+        if broadcasting { wake() } else if subscribed { poll() }
     }
     func sent() {
         if queue.isEmpty && sending {
@@ -253,25 +336,50 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
     }
     func peripheral(_ peripheral:CBPeripheral,didDiscoverServices error:Error?) {
         guard let s = peripheral.services?.first(where:{$0.uuid == serviceID}) else { stop("找不到服务"); return }
-        peripheral.discoverCharacteristics([channelID],for:s)
+        peripheral.discoverCharacteristics([channelID,signalID],for:s)
     }
     func peripheral(_ peripheral:CBPeripheral,didDiscoverCharacteristicsFor service:CBService,error:Error?) {
         guard let c = service.characteristics?.first(where:{$0.uuid == channelID}) else { stop("通道不可用"); return }
         channel = c
+        if let s = service.characteristics?.first(where:{$0.uuid == signalID}) {
+            peripheral.setNotifyValue(true,for:s)
+        } else { legacyPoll() }
+    }
+    func peripheral(_ peripheral:CBPeripheral,didUpdateNotificationStateFor characteristic:CBCharacteristic,error:Error?) {
+        guard peer === peripheral, characteristic.uuid == signalID else { return }
+        if error != nil || !characteristic.isNotifying {
+            subscribed = false
+            log("订阅不可用，改为轮询")
+            legacyPoll()
+            return
+        }
+        subscribed = true
+        timer?.invalidate()
+        pendingRead = true
+        poll()
+    }
+    func legacyPoll() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval:0.15,repeats:true) { [weak self] _ in self?.poll() }
     }
     func poll() {
         guard !busy, let p = peer, let c = channel else { return }
         busy = true
         if let d = queue.first { p.writeValue(d,for:c,type:.withResponse) }
-        else { p.readValue(for:c) }
+        else { pendingRead = false; p.readValue(for:c) }
     }
     func peripheral(_ peripheral:CBPeripheral,didUpdateValueFor characteristic:CBCharacteristic,error:Error?) {
         guard peripheral === peer else { return }
+        if characteristic.uuid == signalID {
+            pendingRead = true
+            poll()
+            return
+        }
         guard error == nil, let d = characteristic.value else { stop("读取失败，请重新配对"); return }
         busy = false
         online()
         receive(d)
+        if subscribed && (pendingRead || !queue.isEmpty || d.first == 0) { poll() }
     }
     func peripheral(_ peripheral:CBPeripheral,didWriteValueFor characteristic:CBCharacteristic,error:Error?) {
         guard peripheral === peer, !queue.isEmpty else { return }
@@ -280,6 +388,7 @@ final class Radio: NSObject, ObservableObject, CBPeripheralManagerDelegate, CBCe
         busy = false
         online()
         sent()
+        if subscribed && (pendingRead || !queue.isEmpty) { poll() }
     }
 }
 
@@ -336,7 +445,7 @@ struct Dashboard: View {
             if vibrate && !items.isEmpty { UIImpactFeedbackGenerator(style:.light).impactOccurred() }
         }
         .onChange(of:island) { r.refreshIsland() }
-        .onChange(of:phase) { if phase == .active { r.tick(); r.refreshIsland() } }
+        .onChange(of:phase) { r.onPhase(phase) }
         .onReceive(pulse) { _ in
             if r.ready { r.refreshIsland(); if autoBattery && !r.sending { share() } }
         }
@@ -419,7 +528,7 @@ struct Dashboard: View {
                 Section("电量与防丢") {
                     Toggle("连接后每分钟分享电量",isOn:$autoBattery)
                     Toggle("意外断开时震动",isOn:$lost)
-                    Text("请保持前台运行。自动分享会通过文本通道发送电量。").font(.caption).foregroundStyle(.secondary)
+                    Text("后台由系统调度，自动分享仅在前台定时执行。自动分享会通过文本通道发送电量。").font(.caption).foregroundStyle(.secondary)
                 }
                 Section("最近收到 · 仅保留在内存中") {
                     if r.messages.isEmpty { Text("暂无消息").foregroundStyle(.secondary) }
@@ -439,13 +548,17 @@ struct Dashboard: View {
                 Section("实时活动") {
                     Toggle("灵动岛与锁屏",isOn:$island)
                     Text("连接后显示对端最近上报的电量，未上报时显示本机电量。").font(.footnote)
+                    LabeledContent("扩展",value:r.hasExtension ? "已安装" : "未检测到")
+                    LabeledContent("实时活动状态",value:r.islandStatus)
+                    Button(r.ready ? "刷新实时活动" : "测试实时活动（30 秒）"){r.testIsland()}.disabled(!island)
+                    Text("测试后回到主屏幕或锁屏查看。安装时请保留 LinkIsland 扩展。").font(.caption)
                     if !r.islandError.isEmpty { Text(r.islandError).foregroundStyle(.orange) }
                 }
                 Section("连接诊断") {
-                    Text("连续轮询或有效写入后确认连接。前台超过 6 秒无通信，广播端会重新等待连接。")
+                    Text("连续轮询或有效写入后确认连接。轮询模式前台超过 10 秒无通信，广播端会重新等待连接。")
                     ForEach(Array(r.events.enumerated()),id:\.offset) { item in Text(item.element).font(.caption.monospacedDigit()) }
                 }
-                Section("关于") { LabeledContent("DualLink",value:"0.2 · BLE");Text("搜索会连接首台匹配设备，请核对配对请求。") }
+                Section("关于") { LabeledContent("DualLink",value:"0.3 · BLE");Text("搜索会连接首台匹配设备，请核对配对请求。") }
             }.navigationTitle("设置")
         }
     }
