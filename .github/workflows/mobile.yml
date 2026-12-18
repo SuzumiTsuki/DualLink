@@ -4,12 +4,14 @@ permissions:
   contents: read
 jobs:
   ios:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: |
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+          xcodebuild -version
           python3 prepare.py ios
-          xcrun --sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" DualLink.swift -o Payload/DualLink.app/DualLink
+          xcrun --sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.2 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" DualLink.swift -o Payload/DualLink.app/DualLink
           plutil -lint Payload/DualLink.app/Info.plist
           zip -r DualLink.ipa Payload
       - uses: actions/upload-artifact@v4
@@ -31,3 +33,4 @@ jobs:
         with:
           name: Android
           path: app/build/outputs/apk/debug/*.apk
+
