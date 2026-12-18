@@ -1,0 +1,60 @@
+name: DualLink
+options:
+  deploymentTarget:
+    iOS: "16.2"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "0.4"
+    CURRENT_PROJECT_VERSION: "40"
+    GENERATE_INFOPLIST_FILE: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  DualLink:
+    type: application
+    platform: iOS
+    sources:
+      - path: Phone.swift
+      - path: LinkAttributes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.suzumitsuki.duallink
+    dependencies:
+      - target: LinkIsland
+        embed: true
+    info:
+      path: AppInfo.plist
+      properties:
+        CFBundleDisplayName: DualLink
+        CFBundleShortVersionString: "0.4"
+        CFBundleVersion: "40"
+        NSSupportsLiveActivities: true
+        NSBluetoothAlwaysUsageDescription: "通过蓝牙与附近设备交换文本与电量。"
+        UIBackgroundModes: [bluetooth-central, bluetooth-peripheral]
+        UILaunchScreen: {}
+  LinkIsland:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Island.swift
+      - path: LinkAttributes.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.suzumitsuki.duallink.LinkIsland
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+    info:
+      path: IslandInfo.plist
+      properties:
+        CFBundleDisplayName: DualLink Live
+        CFBundleShortVersionString: "0.4"
+        CFBundleVersion: "40"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+schemes:
+  DualLink:
+    build:
+      targets:
+        DualLink: all
+
