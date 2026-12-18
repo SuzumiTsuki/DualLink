@@ -10,15 +10,21 @@ jobs:
       - run: |
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
           xcodebuild -version
-          python3 prepare.py ios
-          xcrun --sdk iphoneos swiftc -parse-as-library -target arm64-apple-ios16.2 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" DualLink.swift -o Payload/DualLink.app/DualLink
+          command -v xcodegen || brew install xcodegen
+          xcodegen generate --spec project.yml
+          xcodebuild -project DualLink.xcodeproj -scheme DualLink -configuration Release -destination 'generic/platform=iOS' -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p Payload
+          ditto DerivedData/Build/Products/Release-iphoneos/DualLink.app Payload/DualLink.app
           plutil -lint Payload/DualLink.app/Info.plist
+          plutil -lint Payload/DualLink.app/PlugIns/LinkIsland.appex/Info.plist
+          test -x Payload/DualLink.app/PlugIns/LinkIsland.appex/LinkIsland
           zip -r DualLink.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: SideStore
           path: DualLink.ipa
   android:
+    if: "!contains(github.event.head_commit.message, '[ios-only]')"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,4 +39,6 @@ jobs:
         with:
           name: Android
           path: app/build/outputs/apk/debug/*.apk
+
+
 
